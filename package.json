@@ -1,0 +1,27 @@
+{
+  "name": "multi-ai-orchestrator",
+  "version": "1.2.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "cli": "node src/index.js",
+    "dev:web": "vite",
+    "build:web": "vite build",
+    "test": "node --test test/control-plane.test.js"
+  },
+  "dependencies": {
+    "@google/genai": "latest",
+    "dotenv": "latest",
+    "zod": "latest"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "vite": "latest"
+  }
+}
