@@ -2417,7 +2417,7 @@ function ModelProtocolView({
             <div className="role-matrix" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {customRoles.map((cr) => (
                 <Fragment key={cr.id}>
-                <div className={`role-row ${!cr.enabled ? 'role-row-disabled' : ''}`}>
+                <div className={`role-row role-row-custom ${!cr.enabled ? 'role-row-disabled' : ''}`}>
                   <div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                       <input
@@ -2465,7 +2465,7 @@ function ModelProtocolView({
                     onChange={(val) => quickPatchCustomRole(cr.id, { model: val })}
                   />
 
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'nowrap', minWidth: 0 }}>
                     <select
                       className="select"
                       value={cr.effort}

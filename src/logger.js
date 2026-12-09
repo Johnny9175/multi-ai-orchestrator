@@ -2,6 +2,10 @@ const SECRET_ENV_PATTERN = /(KEY|TOKEN|SECRET|PASSWORD)/i;
 const SECRET_VALUE_PATTERNS = [
   /sk-ant-[A-Za-z0-9_-]{10,}/g, // Anthropic keys
   /AIza[0-9A-Za-z_-]{20,}/g, // Google API keys
+  /ya29\.[0-9A-Za-z_-]{10,}/g, // Google OAuth access tokens
+  /\bBearer\s+[A-Za-z0-9._~+\/=-]{8,}/gi, // Bearer credentials
+  /\b(x-goog-api-key|x-api-key|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token)["']?\s*[:=]\s*["']?(?:(?:Bearer|Basic)\s+)?[^\s,;"']+/gi, // credential headers/fields
+  /\bkey=[^&\s]+/gi, // key= query parameters
 ];
 
 function collectSecretValues() {

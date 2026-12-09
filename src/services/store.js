@@ -677,6 +677,19 @@ export function createStore(dbPath) {
     return getSetting(key);
   }
 
+  // Run checkpoints (spec/plan saved before CODE so a quota-sleeping run can resume) live in `settings`.
+  function saveRunCheckpoint(id, checkpoint) {
+    setSetting(`runCheckpoint:${id}`, checkpoint);
+  }
+
+  function loadRunCheckpoint(id) {
+    return getSetting(`runCheckpoint:${id}`, null);
+  }
+
+  function clearRunCheckpoint(id) {
+    db.prepare('DELETE FROM settings WHERE key = ?').run(`runCheckpoint:${id}`);
+  }
+
   // ---- Runs ----
   const stmtInsertRun = db.prepare(`
     INSERT INTO runs (
@@ -931,6 +944,7 @@ export function createStore(dbPath) {
          WHERE id = ? AND status IN ('queued', 'sleeping_quota')
       `)
       .run(finishedAt, id);
+    if (res.changes > 0) clearRunCheckpoint(id);
     return res.changes > 0 ? getRun(id) : null;
   }
 
@@ -1208,6 +1222,9 @@ export function createStore(dbPath) {
     deleteCustomRole,
     getSetting,
     setSetting,
+    saveRunCheckpoint,
+    loadRunCheckpoint,
+    clearRunCheckpoint,
     enqueueRun,
     getRun,
     listRuns,

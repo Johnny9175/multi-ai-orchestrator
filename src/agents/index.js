@@ -2,7 +2,8 @@ import { createGeminiClient, generateJson } from '../providers/gemini.js';
 import { runClaude } from '../providers/claude-cli.js';
 import { runAgy } from '../providers/agy-cli.js';
 import { askForJson } from '../providers/json.js';
-import { isQuotaOrRateLimitError } from '../services/quota-monitor.js';
+import { isQuotaOrRateLimitError, parseQuotaResetAt } from '../services/quota-monitor.js';
+import { redact } from '../logger.js';
 import {
   TaskSpecSchema,
   TASK_SPEC_SHAPE,
@@ -93,6 +94,60 @@ Severity: "critical" = broken/insecure, "major" = criterion unmet or significant
 Set "approved": true only if there are no critical or major issues and the tests passed (or were not applicable).
 Return only JSON with exactly this shape:
 ${REVIEW_SHAPE}`;
+
+const PROVIDER_ERROR_MAX_CHARS = 160;
+const PROVIDER_ERROR_SCAN_CHARS = 8000;
+
+/** One-line, redacted, truncated description of a provider failure (no JSON bodies, no secrets). */
+export function summarizeProviderError(err) {
+  const raw = String(err?.message ?? err ?? 'unknown error');
+  const redacted = redact(raw).slice(0, PROVIDER_ERROR_SCAN_CHARS);
+  let depth = 0;
+  let stripped = '';
+  for (const ch of redacted) {
+    if (ch === '{') depth += 1;
+    else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0) stripped += ' ';
+    } else if (depth === 0) stripped += ch;
+  }
+  const safe = stripped.replace(/\s+/g, ' ').trim() || 'unknown error';
+  return safe.length > PROVIDER_ERROR_MAX_CHARS ? `${safe.slice(0, PROVIDER_ERROR_MAX_CHARS)}…` : safe;
+}
+
+function chainEntry(provider, err) {
+  const quota = isQuotaOrRateLimitError(err);
+  return {
+    provider,
+    quota,
+    summary: summarizeProviderError(err),
+    resetAt: quota ? parseQuotaResetAt(err?.message) : null,
+  };
+}
+
+/**
+ * Builds the error thrown when every provider tried for a role failed. Mentions each provider in order;
+ * quota entries carry an explicit marker so isQuotaOrRateLimitError still matches after truncation.
+ */
+export function buildChainError(roleName, chain) {
+  const parts = chain.map((c) => `${c.provider}: ${c.quota ? '[quota reached] ' : ''}${c.summary}`);
+  const err = new Error(`Tất cả provider thất bại cho vai trò "${roleName}" — ${parts.join('; ')}`);
+  err.code = 'ALL_PROVIDERS_FAILED';
+  err.resetHints = chain.map((c) => c.resetAt).filter(Boolean);
+  if (err.resetHints.length > 0) err.resetAt = err.resetHints.slice().sort()[0];
+  return err;
+}
+
+// Single failure keeps the original error (annotated with the parsed reset time); several become a chain error.
+function finalChainError(roleName, chain, lastErr) {
+  if (chain.length > 1) return buildChainError(roleName, chain);
+  const only = chain[0];
+  if (lastErr && typeof lastErr === 'object' && only?.resetAt) {
+    lastErr.resetAt = only.resetAt;
+    lastErr.resetHints = [only.resetAt];
+  }
+  return lastErr;
+}
 
 function clip(text) {
   if (text === null) return '(none)';
@@ -320,6 +375,7 @@ export function createAgents(
     const wantClaude = spec.provider === 'claude';
     const toolsList = Array.isArray(claudeAllowedTools) && claudeAllowedTools.length > 0 ? claudeAllowedTools : CODING_TOOLS;
     let triedClaude = false;
+    const chain = [];
 
     if (wantClaude && canUseClaude()) {
       triedClaude = true;
@@ -345,11 +401,14 @@ export function createAgents(
         );
         return { ...res, provider: `claude:${spec.model}(${spec.effort})` };
       } catch (err) {
-        if (signal?.aborted || !autoFallback || !agyAvailable) throw err;
+        if (signal?.aborted) throw err;
+        chain.push(chainEntry('claude', err));
+        if (!autoFallback || !agyAvailable) throw finalChainError(roleName, chain, err);
         const reason = isQuotaOrRateLimitError(err) ? 'Claude chạm giới hạn quota' : err.message;
         onEvent?.({
           kind: 'fallback',
           message: `${reason} → Tự động chuyển vai trò ${roleName} sang Antigravity CLI (agy)`,
+          resetAt: chain[chain.length - 1].resetAt ?? undefined,
         });
       }
     } else if (wantClaude && quotaMonitor?.shouldPreemptivelyFallbackClaude() && agyAvailable) {
@@ -385,37 +444,46 @@ export function createAgents(
         providerHealth?.markOk('agy');
         return { ...res, provider: `agy:${agyMod || 'default'}(${spec.effort})` };
       } catch (err) {
-        if (!signal?.aborted) providerHealth?.markFailure('agy', err);
-        if (triedClaude || signal?.aborted || !autoFallback || !claudeAvailable) throw err;
+        if (signal?.aborted) throw err;
+        providerHealth?.markFailure('agy', err);
+        chain.push(chainEntry('agy', err));
+        if (triedClaude || !autoFallback || !claudeAvailable) throw finalChainError(roleName, chain, err);
         onEvent?.({
           kind: 'fallback',
           message: `AGY gặp lỗi (${err.message}) → Tự động chuyển vai trò ${roleName} sang Claude Code CLI`,
+          resetAt: chain[chain.length - 1].resetAt ?? undefined,
         });
       }
     }
 
     if (!triedClaude && claudeAvailable) {
       const fallbackMod = config.models[roleName] || 'sonnet';
-      const res = await withStallRetry(
-        () =>
-          runClaude({
-            bin: config.claude.bin,
-            prompt,
-            systemPrompt,
-            model: fallbackMod,
-            effort: toCliEffort(spec.effort),
-            cwd: workspaceDir,
-            allowedTools: toolsList,
-            maxTurns: maxAgentTurns,
-            timeoutMs: agentTimeoutMs,
-            stallTimeoutMs,
-            signal,
-            onEvent,
-          }),
-        roleName,
-        onEvent,
-      );
-      return { ...res, provider: `claude:${fallbackMod}(${spec.effort})` };
+      try {
+        const res = await withStallRetry(
+          () =>
+            runClaude({
+              bin: config.claude.bin,
+              prompt,
+              systemPrompt,
+              model: fallbackMod,
+              effort: toCliEffort(spec.effort),
+              cwd: workspaceDir,
+              allowedTools: toolsList,
+              maxTurns: maxAgentTurns,
+              timeoutMs: agentTimeoutMs,
+              stallTimeoutMs,
+              signal,
+              onEvent,
+            }),
+          roleName,
+          onEvent,
+        );
+        return { ...res, provider: `claude:${fallbackMod}(${spec.effort})` };
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        chain.push(chainEntry('claude', err));
+        throw finalChainError(roleName, chain, err);
+      }
     }
 
     throw new Error('Neither Claude Code CLI nor Antigravity CLI is available for coding role.');
@@ -425,12 +493,13 @@ export function createAgents(
     const spec = roleSpec || rt.roles[roleName];
     const order = [spec.provider];
     if (autoFallback) {
-      for (const p of ['agy', 'claude', 'gemini']) {
+      for (const p of ['agy', 'claude']) {
         if (!order.includes(p)) order.push(p);
       }
     }
 
     let lastErr = null;
+    const chain = [];
     const skippedDown = new Set();
     for (let i = 0; i < order.length; i++) {
       const prov = order[i];
@@ -438,6 +507,7 @@ export function createAgents(
         lastErr ??= new Error(`${prov} đang bị tạm vô hiệu`);
         if (!skippedDown.has(prov)) {
           skippedDown.add(prov);
+          chain.push({ provider: prov, quota: false, summary: 'đang bị tạm vô hiệu (lỗi cấu hình)', resetAt: null });
           onEvent?.({ kind: 'fallback', message: `${prov} đang bị tạm vô hiệu (lỗi cấu hình) → Bỏ qua cho vai trò ${roleName}` });
         }
         continue;
@@ -446,6 +516,7 @@ export function createAgents(
         onEvent?.({
           kind: 'fallback',
           message: `${order[i - 1]} gặp lỗi (${lastErr.message}) → Chuyển ${roleName} sang ${prov}`,
+          resetAt: chain.length > 0 ? (chain[chain.length - 1].resetAt ?? undefined) : undefined,
         });
       }
 
@@ -466,6 +537,7 @@ export function createAgents(
         } catch (err) {
           if (signal?.aborted) throw err;
           providerHealth?.markFailure('gemini', err);
+          chain.push(chainEntry('gemini', err));
           lastErr = err;
         }
       } else if (prov === 'claude' && canUseClaude()) {
@@ -497,6 +569,7 @@ export function createAgents(
           return { ...out, provider: `claude:${clModel}(${spec.effort})` };
         } catch (err) {
           if (signal?.aborted) throw err;
+          chain.push(chainEntry('claude', err));
           lastErr = err;
         }
       } else if (prov === 'agy' && agyAvailable) {
@@ -531,12 +604,14 @@ export function createAgents(
         } catch (err) {
           if (signal?.aborted) throw err;
           providerHealth?.markFailure('agy', err);
+          chain.push(chainEntry('agy', err));
           lastErr = err;
         }
       }
     }
 
-    throw lastErr ?? new Error(`No AI provider available for role "${roleName}".`);
+    if (!lastErr) throw new Error(`No AI provider available for role "${roleName}".`);
+    throw finalChainError(roleName, chain, lastErr);
   }
 
   return {

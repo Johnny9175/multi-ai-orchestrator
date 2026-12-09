@@ -28,6 +28,99 @@ export function isQuotaOrRateLimitError(err) {
   return RATE_LIMIT_PATTERNS.some((p) => p.test(msg));
 }
 
+const MAX_RESET_WINDOW_MS = 8 * 24 * HOUR;
+
+function zonedParts(ms, timeZone) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric',
+  });
+  const out = {};
+  for (const part of fmt.formatToParts(new Date(ms))) out[part.type] = Number(part.value);
+  return out;
+}
+
+// Next instant (strictly after nowMs) whose wall-clock time in `timeZone` (or local when invalid/absent) is hh:mm.
+function nextWallClockMs(nowMs, hh, mm, timeZone) {
+  let tz;
+  if (timeZone) {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone });
+      tz = timeZone;
+    } catch {
+      tz = undefined;
+    }
+  }
+  if (!tz) {
+    const d = new Date(nowMs);
+    d.setHours(hh, mm, 0, 0);
+    if (d.getTime() <= nowMs) d.setDate(d.getDate() + 1);
+    return d.getTime();
+  }
+  const p = zonedParts(nowMs, tz);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+  const offset = asUtc - nowMs; // zone offset relative to UTC at "now"
+  let target = Date.UTC(p.year, p.month - 1, p.day, hh, mm, 0) - offset;
+  if (target <= nowMs) target += 24 * HOUR;
+  return target;
+}
+
+/**
+ * Extracts the quota reset instant from a provider error text. Conservative: returns an ISO string only
+ * when it lies within (now, now + 8d], otherwise null.
+ * Supports: "resets 10:40am (Asia/Bangkok)", "Resets in 119h1m42s", trailing "|<epoch>", and ISO timestamps.
+ */
+export function parseQuotaResetAt(text, nowMs = Date.now()) {
+  const s = String(text ?? '');
+  if (!s) return null;
+  let ms = null;
+
+  const rel = s.match(/resets?\s+in\s+((?:\d+\s*d\s*)?(?:\d+\s*h\s*)?(?:\d+\s*m\s*)?(?:\d+(?:\.\d+)?\s*s)?)/i);
+  const relBody = rel?.[1]?.trim();
+  if (relBody) {
+    const g = (u) => Number(relBody.match(new RegExp(String.raw`(\d+(?:\.\d+)?)\s*${u}`, 'i'))?.[1] ?? 0);
+    const total = g('d') * 24 * HOUR + g('h') * HOUR + g('m') * MIN + g('s') * 1000;
+    if (total > 0) ms = nowMs + total;
+  }
+
+  if (ms === null) {
+    const clock = s.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b(?:\s*\(([^)]{1,64})\))?/i);
+    if (clock) {
+      let hh = Number(clock[1]) % 12;
+      if (/pm/i.test(clock[3])) hh += 12;
+      const mm = Number(clock[2] ?? 0);
+      if (mm < 60 && Number(clock[1]) >= 1 && Number(clock[1]) <= 12) {
+        ms = nextWallClockMs(nowMs, hh, mm, clock[4]?.trim());
+      }
+    }
+  }
+
+  if (ms === null) {
+    const epoch = s.match(/\|(\d{10,13})\s*$/);
+    if (epoch) {
+      const n = Number(epoch[1]);
+      ms = epoch[1].length <= 10 ? n * 1000 : n;
+    }
+  }
+
+  if (ms === null) {
+    const iso = s.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})/);
+    if (iso) {
+      const t = Date.parse(iso[0]);
+      if (Number.isFinite(t)) ms = t;
+    }
+  }
+
+  if (ms === null || !Number.isFinite(ms) || ms <= nowMs || ms > nowMs + MAX_RESET_WINDOW_MS) return null;
+  return new Date(ms).toISOString();
+}
+
 function getClaudeProjectDirs() {
   const env = process.env.CLAUDE_CONFIG_DIR;
   const bases = env
@@ -299,9 +392,15 @@ export function createQuotaMonitor({ agyBin = 'agy', warn5hTokens = 3_500_000, a
    * Computes an ISO timestamp when quota is expected to recover across Claude 5h window
    * and any exhausted AGY quota buckets, or 30-minute cooldown fallback.
    */
-  function getNextResetTime() {
+  function getNextResetTime({ hints } = {}) {
     const candidates = [];
     const now = Date.now();
+
+    // Reset instants parsed from real provider errors take precedence over estimates.
+    const hintMs = (Array.isArray(hints) ? hints : [])
+      .map((h) => Date.parse(h))
+      .filter((t) => Number.isFinite(t) && t > now && t <= now + MAX_RESET_WINDOW_MS);
+    if (hintMs.length > 0) return new Date(Math.min(...hintMs) + 30 * 1000).toISOString();
 
     const snap = getClaudeSnapshot(false);
     if (snap?.active5h && snap?.windowEndAt) {

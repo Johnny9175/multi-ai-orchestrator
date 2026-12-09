@@ -12,7 +12,7 @@ import {
   isSafeRelativePath,
 } from '../src/services/smart-gate.js';
 import { computeNextRun, parseInboxTaskLine } from '../src/services/scheduler.js';
-import { isQuotaOrRateLimitError, normalizeAgyUsage } from '../src/services/quota-monitor.js';
+import { isQuotaOrRateLimitError, normalizeAgyUsage, parseQuotaResetAt, createQuotaMonitor } from '../src/services/quota-monitor.js';
 import { createModelCatalog } from '../src/services/model-catalog.js';
 import {
   parseAgyStreamLine,
@@ -34,10 +34,11 @@ import { loadConfig } from '../src/config.js';
 import { createQueueRunner, nextLocalMidnightISO, computeFallbackStats } from '../src/services/queue-runner.js';
 import { createWorkspaceFs } from '../src/tools/fs-tools.js';
 import { runApprovedCommand } from '../src/tools/exec-tool.js';
-import { createAgents, resolveRuntimeConfig, sanitizeModelOverride } from '../src/agents/index.js';
+import { createAgents, resolveRuntimeConfig, sanitizeModelOverride, buildChainError, summarizeProviderError } from '../src/agents/index.js';
 import { detectWorkspaceStack } from '../src/services/stack-detector.js';
 import { mergeBranchIntoMain } from '../src/tools/git-tools.js';
 import { runPipeline } from '../src/orchestrator.js';
+import { redact } from '../src/logger.js';
 import { startControlPlane } from '../src/server.js';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
@@ -3534,5 +3535,311 @@ test('R7/R8 roles import/export HTTP: auth, route order, body limits', async () 
     await app.close();
     store.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Q1/Q2: parseQuotaResetAt reads real provider messages; getNextResetTime prefers hints (min + 30s)', () => {
+  const now = Date.parse('2026-12-09T02:30:00.000Z');
+  assert.equal(
+    parseQuotaResetAt("You've hit your 5-hour limit · resets 10:40am (Asia/Bangkok)", now),
+    '2026-12-09T03:40:00.000Z',
+  );
+  // Already passed today in that zone -> next day
+  assert.equal(parseQuotaResetAt('limit reached, resets 9:00am (Asia/Bangkok)', now), '2026-12-10T02:00:00.000Z');
+  const rel = parseQuotaResetAt('Third-party quota reached. Resets in 119h1m42s.', now);
+  assert.equal(Date.parse(rel), now + (119 * 3600 + 60 + 42) * 1000);
+  assert.equal(parseQuotaResetAt('Resets in 300h', now), null); // beyond 8 days
+  assert.equal(parseQuotaResetAt('quota reached | 1000000000', now), null); // epoch in the past
+  assert.equal(parseQuotaResetAt('quota reached', now), null);
+  assert.equal(parseQuotaResetAt('', now), null);
+  assert.doesNotThrow(() => parseQuotaResetAt('resets 1pm (Not/AZone)', now));
+  assert.equal(Date.parse(parseQuotaResetAt('resets 1pm (Not/AZone)', now)) > now, true);
+
+  const mon = createQuotaMonitor({ agyAvailable: false });
+  const at = Date.now() + 3 * 3600_000;
+  const far = Date.now() + 100 * 3600_000;
+  assert.equal(
+    mon.getNextResetTime({ hints: [new Date(far).toISOString(), new Date(at).toISOString(), 'garbage'] }),
+    new Date(at + 30_000).toISOString(),
+  );
+  const fallback = Date.parse(mon.getNextResetTime({ hints: [] }));
+  assert.ok(fallback > Date.now());
+});
+
+test('E1: chain error lists every provider in order, redacts secrets, keeps quota detection', () => {
+  const quota = new Error("You've hit your 5-hour limit · resets 10:40am (Asia/Bangkok)");
+  const agyQ = new Error('Third-party quota reached. Resets in 119h1m42s.');
+  const gem = new Error('{"error":{"code":401,"message":"API key AIzaSyA1234567890abcdefghijklmnopqrstuvw invalid"}}');
+  const chain = [
+    { provider: 'claude', quota: true, summary: summarizeProviderError(quota), resetAt: null },
+    { provider: 'agy', quota: true, summary: summarizeProviderError(agyQ), resetAt: null },
+    { provider: 'gemini', quota: false, summary: summarizeProviderError(gem), resetAt: null },
+  ];
+  const err = buildChainError('planner', chain);
+  assert.equal(err.code, 'ALL_PROVIDERS_FAILED');
+  assert.ok(err.message.indexOf('claude:') < err.message.indexOf('agy:'));
+  assert.ok(err.message.indexOf('agy:') < err.message.indexOf('gemini:'));
+  assert.ok(!/AIza/.test(err.message));
+  assert.ok(!err.message.includes('{'));
+  assert.equal(isQuotaOrRateLimitError(err), true);
+  const hard = buildChainError('planner', [
+    { provider: 'claude', quota: false, summary: 'not installed', resetAt: null },
+    { provider: 'agy', quota: false, summary: 'exit 2', resetAt: null },
+  ]);
+  assert.equal(isQuotaOrRateLimitError(hard), false);
+  assert.ok(summarizeProviderError(new Error('x'.repeat(1000))).length <= 161);
+});
+
+test('S1: provider error summaries redact OAuth, Bearer and header credentials', () => {
+  const cases = [
+    ['tok ya29.a0AfH6SMBxxxxxxxxxxxxxxxxxxxx', ['ya29.', 'a0AfH6SMB']],
+    ['Authorization: Bearer abcDEF123456789xyz', ['abcDEF123456789xyz']],
+    ['x-goog-api-key: SECRETVALUE123456', ['SECRETVALUE123456']],
+    ['sent bearer lowercaseTOKEN987654 to server', ['lowercaseTOKEN987654']],
+    ['line one\nAuthorization: Bearer multiLineTok12345\nline three', ['multiLineTok12345']],
+    ['GET /v1?key=QUERYKEYVALUE12345&x=1 failed', ['QUERYKEYVALUE12345']],
+    [`${'a'.repeat(150)}ya29.${'q'.repeat(40)}`, ['ya29.', 'qqqqqqqq']],
+  ];
+  for (const [input, secrets] of cases) {
+    const out = summarizeProviderError(new Error(input));
+    for (const secret of secrets) assert.ok(!out.includes(secret), `leaked ${secret} in: ${out}`);
+    const chainMsg = buildChainError('planner', [{ provider: 'claude', quota: false, summary: out, resetAt: null }]).message;
+    for (const secret of secrets) assert.ok(!chainMsg.includes(secret));
+  }
+});
+
+test('S2: summarizeProviderError is linear on many braces and keeps text after JSON', () => {
+  const started = Date.now();
+  const out = summarizeProviderError(new Error('{'.repeat(100_000)));
+  assert.ok(Date.now() - started < 1000);
+  assert.ok(out.length <= 161);
+  assert.equal(
+    summarizeProviderError(new Error('failed {"a":{"b":1}} then quota reached {"c":2} tail')),
+    'failed then quota reached tail',
+  );
+});
+
+test('S1b: secrets straddling the 8000-char scan cap do not leak; redact is linear on 1MB', () => {
+  const big = '{' + 'a'.repeat(7900) + '}';
+  const variants = [
+    ['AIza' + 'B'.repeat(35), ['AIza', 'BBBB']],
+    ['ya29.' + 'Q'.repeat(40), ['ya29', 'QQQQ']],
+    ['Bearer ' + 'Z'.repeat(40), ['Bearer Z', 'ZZZZ']],
+  ];
+  for (const [secret, banned] of variants) {
+    for (const offset of [7985, 7990, 7995]) {
+      const prefix = 'err ' + big;
+      const msg = prefix + ' '.repeat(Math.max(0, offset - prefix.length)) + secret + ' tail';
+      const out = summarizeProviderError(new Error(msg));
+      for (const b of banned) assert.ok(!out.includes(b), `leaked ${b} at ${offset}: ${out}`);
+    }
+  }
+  const started = Date.now();
+  redact('x'.repeat(500_000) + 'AIza' + 'B'.repeat(500_000));
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('S2b: redact masks JSON-quoted headers, Basic values, api_key and access_token', () => {
+  const cases = [
+    ['{"x-goog-api-key":"SECRETVALUE123456"}', 'SECRETVALUE123456'],
+    ['"x-goog-api-key": "SECRETVALUE123456"', 'SECRETVALUE123456'],
+    ['Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+    ['api_key=FAKEAPIKEYVALUE99', 'FAKEAPIKEYVALUE99'],
+    ['"access_token":"FAKEACCESSTOK77"', 'FAKEACCESSTOK77'],
+    ['"refresh_token":"FAKEREFRESH55"', 'FAKEREFRESH55'],
+  ];
+  for (const [input, secret] of cases) assert.ok(!redact(input).includes(secret), `leaked in ${input}`);
+  assert.equal(isQuotaOrRateLimitError('429 rate limit key=abc'), true);
+});
+
+test('F1/F2/E1: auto fallback never reaches Gemini unless the role is assigned to it; failures form a chain', async () => {
+  const cfg = {
+    projectRoot: os.tmpdir(),
+    keys: { gemini: 'AIzaFAKEKEYFORTESTSONLY00000000000000000' },
+    claude: { bin: 'nonexistent-bin-xyz' },
+    agy: { bin: 'nonexistent-bin-xyz', model: '', effort: 'high' },
+    routing: { defaultPreset: 'hybrid', autoFallback: true },
+    models: { orchestrator: 'opus', coder: 'opus', debugger: 'sonnet', gemini: 'gemini-x', agy: 'default' },
+    gemini: { thinkingLevel: 'HIGH' },
+    limits: { maxAgentTurns: 2, agentTimeoutMs: 5000, stallTimeoutMs: 5000 },
+  };
+  const agents = createAgents(cfg, { claudeAvailable: true, agyAvailable: true, providerHealth: null });
+  const realFetch = globalThis.fetch;
+  let geminiCalls = 0;
+  globalThis.fetch = async () => {
+    geminiCalls += 1;
+    return new Response('{"error":{"code":401,"message":"bad key"}}', { status: 401, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const run = (provider) =>
+      agents.runCustomSpecialist({
+        customRole: { label: 'Advisor', phase: 'pre_plan', provider, model: 'default', effort: 'high', systemPrompt: 's' },
+        spec: {},
+        workspaceDir: os.tmpdir(),
+      });
+    await assert.rejects(run('agy'), (e) => {
+      assert.equal(e.code, 'ALL_PROVIDERS_FAILED');
+      assert.match(e.message, /agy:.*claude:/);
+      assert.ok(!/gemini:/.test(e.message));
+      return true;
+    });
+    assert.equal(geminiCalls, 0, 'Gemini must not be called as an automatic fallback');
+
+    await assert.rejects(run('gemini'), (e) => {
+      assert.match(e.message, /gemini:.*agy:.*claude:/);
+      assert.ok(!/AIza/.test(e.message));
+      return true;
+    });
+    assert.ok(geminiCalls >= 1, 'a role assigned to Gemini still calls Gemini first');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test('Q3/R1/R2/F3: quota sleep wakes at the parsed reset time and resumes without re-running decompose/plan', async () => {
+  const counts = { decompose: 0, plan: 0, code: 0 };
+  const quotaMsg = 'Third-party quota reached. Resets in 3h0m0s.';
+  const buildAgents = () => ({
+    preset: 'hybrid',
+    models: { orchestrator: 'opus', coder: 'opus', debugger: 'sonnet', gemini: 'gemini', agy: 'default' },
+    decompose: async () => {
+      counts.decompose += 1;
+      return {
+        provider: 'claude:opus',
+        usage: { inputTokens: 1, outputTokens: 1 },
+        data: { goal: 'Export z', requirements: ['Add z'], constraints: [], acceptanceCriteria: ['ok'] },
+      };
+    },
+    plan: async () => {
+      counts.plan += 1;
+      return {
+        provider: 'agy:default',
+        usage: { inputTokens: 1, outputTokens: 1 },
+        data: {
+          summary: 'Write z',
+          steps: [{ id: '1', description: 'Write z.txt', files: ['z.txt'] }],
+          verifyCommands: [],
+          acceptanceCriteria: ['z.txt exists'],
+          risks: [],
+        },
+      };
+    },
+    code: async ({ workspaceDir }) => {
+      counts.code += 1;
+      if (counts.code === 1) {
+        const err = new Error(`Tất cả provider thất bại cho vai trò "coder" — claude: [quota reached] limit; agy: [quota reached] ${quotaMsg}`);
+        err.resetHints = [new Date(Date.now() + 3 * 3600_000).toISOString()];
+        err.resetAt = err.resetHints[0];
+        throw err;
+      }
+      await fs.writeFile(path.join(workspaceDir, 'z.txt'), 'z\n', 'utf8');
+      return { provider: 'agy:default', text: 'Done', usage: { inputTokens: 1, outputTokens: 1 } };
+    },
+    debug: async () => ({ provider: 'agy:default', text: 'Debug', usage: { inputTokens: 0, outputTokens: 0 } }),
+    review: async () => ({
+      provider: 'agy:default',
+      usage: { inputTokens: 1, outputTokens: 1 },
+      data: { approved: true, summary: 'Clean', issues: [] },
+    }),
+    decide: async () => ({
+      provider: 'claude:opus',
+      usage: { inputTokens: 1, outputTokens: 1 },
+      data: { action: 'stop', reason: 'done', instructions: '' },
+    }),
+  });
+  const waitFor = async (fn) => {
+    for (let i = 0; i < 200; i++) {
+      if (fn()) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return false;
+  };
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'mao-q3-'));
+  await fs.mkdir(path.join(tmpRoot, 'ws-q3'), { recursive: true });
+  const store = createStore(':memory:');
+  const runner = createQueueRunner({
+    config: {
+      projectRoot: tmpRoot,
+      limits: { maxConcurrentRuns: 1, maxDebugRounds: 1, maxReviewRounds: 1, maxAutoDeleteFiles: 3, commandTimeoutMs: 15000, maxTokensPerRun: 0 },
+      server: { workspaceRoot: tmpRoot },
+      routing: { defaultPreset: 'hybrid', defaultAutopilotMode: 'trusted' },
+    },
+    store,
+    smartGate: null,
+    quotaMonitor: createQuotaMonitor({ agyAvailable: false }),
+    claudeAvailable: false,
+    agyAvailable: false,
+    createAgentsImpl: buildAgents,
+  });
+  try {
+    const before = Date.now();
+    const run = store.enqueueRun({ workspace: 'ws-q3', task: 'Write z', gitBranch: false, useWorktree: false });
+    assert.ok(await waitFor(() => store.getRun(run.id).status === 'sleeping_quota'), 'run must sleep on quota');
+    const sleeping = store.getRun(run.id);
+    const wake = Date.parse(sleeping.wakeAt);
+    assert.ok(Math.abs(wake - (before + 3 * 3600_000 + 30_000)) < 60_000, `wakeAt must follow the parsed reset time, got ${sleeping.wakeAt}`);
+    const cp = store.loadRunCheckpoint(run.id);
+    assert.equal(cp.v, 1);
+    assert.equal(cp.stage, 'CODE');
+    assert.equal(cp.spec.goal, 'Export z');
+    assert.deepEqual(counts, { decompose: 1, plan: 1, code: 1 });
+
+    store.updateRun(run.id, { wakeAt: new Date(Date.now() - 1000).toISOString() });
+    runner.checkSleepingQuotaRuns();
+    assert.ok(await waitFor(() => store.getRun(run.id).status === 'done'), 'woken run must finish');
+    assert.deepEqual(counts, { decompose: 1, plan: 1, code: 2 }, 'resume must skip decompose and plan');
+    assert.equal(store.loadRunCheckpoint(run.id), null, 'checkpoint is cleared when the run finishes');
+  } finally {
+    runner.stop();
+    store.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('R2: store checkpoints save/load/clear and cancelling a sleeping run clears them; invalid checkpoint restarts from DECOMPOSE', async () => {
+  const store = createStore(':memory:');
+  try {
+    const r = store.enqueueRun({ workspace: 'w', task: 'T' });
+    assert.equal(store.loadRunCheckpoint(r.id), null);
+    store.saveRunCheckpoint(r.id, { v: 1, stage: 'PLAN', spec: { goal: 'g' } });
+    assert.equal(store.loadRunCheckpoint(r.id).stage, 'PLAN');
+    store.clearRunCheckpoint(r.id);
+    assert.equal(store.loadRunCheckpoint(r.id), null);
+    store.saveRunCheckpoint(r.id, { v: 1, stage: 'PLAN', spec: { goal: 'g' } });
+    assert.ok(store.cancelQueuedRun(r.id));
+    assert.equal(store.loadRunCheckpoint(r.id), null);
+  } finally {
+    store.close();
+  }
+
+  for (const bad of [{ v: 2, stage: 'PLAN', spec: { goal: 'g' } }, { v: 1, stage: 'CODE', spec: { goal: 'g' } }, 'junk', { v: 1, stage: 'PLAN', spec: {} }]) {
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mao-r2-'));
+    let decomposed = 0;
+    const agents = {
+      preset: 'hybrid',
+      models: {},
+      decompose: async () => {
+        decomposed += 1;
+        throw new Error('stop after decompose');
+      },
+    };
+    try {
+      await assert.rejects(
+        runPipeline({
+          runId: 'r2',
+          task: 'T',
+          workspaceDir: tmp,
+          agents,
+          limits: { maxDebugRounds: 1, maxReviewRounds: 1, maxAutoDeleteFiles: 3, commandTimeoutMs: 5000 },
+          smartGate: null,
+          options: { resume: bad, useWorktree: false, gitBranch: false },
+          emit: () => {},
+        }),
+        /stop after decompose/,
+      );
+      assert.equal(decomposed, 1, 'invalid checkpoint must fall back to a full run');
+    } finally {
+      await fs.rm(tmp, { recursive: true, force: true });
+    }
   }
 });

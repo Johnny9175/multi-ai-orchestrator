@@ -20,6 +20,17 @@ function hasBlockingIssues(review) {
   return review.issues.some((i) => i.severity === 'critical' || i.severity === 'major');
 }
 
+const CHECKPOINT_VERSION = 1;
+
+/** Returns the checkpoint when it is structurally valid for resuming, otherwise null (run starts from scratch). */
+function validateResumeCheckpoint(cp) {
+  if (!cp || typeof cp !== 'object' || cp.v !== CHECKPOINT_VERSION) return null;
+  if (!cp.spec || typeof cp.spec !== 'object' || typeof cp.spec.goal !== 'string') return null;
+  if (cp.stage === 'PLAN') return cp;
+  if (cp.stage === 'CODE' && cp.plan && typeof cp.plan === 'object' && Array.isArray(cp.plan.verifyCommands)) return cp;
+  return null;
+}
+
 /**
  * Deterministic pipeline with Git Worktree isolation, Auto-Stack unlocking,
  * Smart Gate + Workspace Allowlist, Runtime Smoke Probe, Workspace Memory,
@@ -89,7 +100,13 @@ export async function runPipeline({
     } else if (e.kind === 'tool_result' && e.isError) {
       emit({ type: 'warn', stage, role, message: `${e.name} returned an error` });
     } else if (e.kind === 'fallback') {
-      emit({ type: 'warn', stage, role, message: e.message });
+      emit({
+        type: 'warn',
+        stage,
+        role,
+        message: e.message,
+        ...(e.resetAt ? { data: { resetAt: e.resetAt } } : {}),
+      });
     }
   };
 
@@ -249,79 +266,103 @@ export async function runPipeline({
       return { passed: allPassed, skipped, results };
     }
 
-    // ---- DECOMPOSE ----
-    enterStage('DECOMPOSE', 'Orchestrator đang phân tích yêu cầu');
-    const fileTree = await workspaceFs.listDir('.', true);
-    let spec;
-    if (roleEnabled('orchestrator')) {
-      const decomposed = await agents.decompose({
-        task,
-        fileTree,
-        workspaceMemoryText,
-        workspaceDir: workspaceFs.root,
-        signal,
-        onEvent: agentListener('DECOMPOSE', 'orchestrator'),
-      });
-      track('orchestrator', decomposed.usage, decomposed.provider);
-      spec = decomposed.data;
-      emit({ type: 'log', stage: 'DECOMPOSE', role: 'orchestrator', message: spec.goal, data: spec });
-    } else {
-      spec = {
-        goal: task.trim().slice(0, 140),
-        requirements: [task.trim()],
-        constraints: [],
-        acceptanceCriteria: ['All applicable verification commands pass cleanly'],
-      };
-      emit({ type: 'log', stage: 'DECOMPOSE', message: 'Bỏ qua Orchestrator (vai trò đang tắt) → Chuyển thẳng yêu cầu' });
-    }
-
-    // ---- CUSTOM PRE-PLAN SPECIALISTS ----
-    for (const cr of activeCustomRoles.filter((r) => r.phase === 'pre_plan')) {
-      if (typeof agents.runCustomSpecialist !== 'function') break;
-      emit({ type: 'log', stage: 'PLAN', role: cr.label, message: `Chuyên gia [${cr.label}] đang phân tích trước khi lập Plan` });
-      const adv = await agents.runCustomSpecialist({
-        customRole: cr,
-        spec,
-        fileTree,
-        stackInfo,
-        workspaceMemoryText,
-        workspaceDir: workspaceFs.root,
-        signal,
-        onEvent: agentListener('PLAN', cr.label),
-      });
-      track(cr.label, adv.usage, adv.provider);
-      if (adv.notes?.trim()) {
-        workspaceMemoryText = [workspaceMemoryText, `## Guidance from ${cr.label}\n${adv.notes.trim()}`]
-          .filter(Boolean)
-          .join('\n\n');
-        emit({ type: 'log', stage: 'PLAN', role: cr.label, message: adv.notes.trim().slice(0, 300) });
+    // ---- RESUME CHECKPOINT (woken from quota sleep: skip stages whose output was already saved) ----
+    const resumeCp = validateResumeCheckpoint(options.resume);
+    const saveCheckpoint = (cp) => {
+      try {
+        options.onCheckpoint?.(cp);
+      } catch (cpErr) {
+        emit({ type: 'warn', stage: 'PLAN', message: `Không lưu được checkpoint: ${cpErr.message}` });
       }
+    };
+    let spec = resumeCp?.spec;
+    let plan = resumeCp?.stage === 'CODE' ? resumeCp.plan : undefined;
+    if (resumeCp) {
+      if (typeof resumeCp.workspaceMemoryText === 'string') workspaceMemoryText = resumeCp.workspaceMemoryText;
+      emit({
+        type: 'log',
+        stage: 'QUEUED',
+        message: `Tiếp tục từ bước ${resumeCp.stage} (bỏ qua các bước đã xong)`,
+      });
+    }
+    const fileTree = await workspaceFs.listDir('.', true);
+
+    if (!resumeCp) {
+      // ---- DECOMPOSE ----
+      enterStage('DECOMPOSE', 'Orchestrator đang phân tích yêu cầu');
+      if (roleEnabled('orchestrator')) {
+        const decomposed = await agents.decompose({
+          task,
+          fileTree,
+          workspaceMemoryText,
+          workspaceDir: workspaceFs.root,
+          signal,
+          onEvent: agentListener('DECOMPOSE', 'orchestrator'),
+        });
+        track('orchestrator', decomposed.usage, decomposed.provider);
+        spec = decomposed.data;
+        emit({ type: 'log', stage: 'DECOMPOSE', role: 'orchestrator', message: spec.goal, data: spec });
+      } else {
+        spec = {
+          goal: task.trim().slice(0, 140),
+          requirements: [task.trim()],
+          constraints: [],
+          acceptanceCriteria: ['All applicable verification commands pass cleanly'],
+        };
+        emit({ type: 'log', stage: 'DECOMPOSE', message: 'Bỏ qua Orchestrator (vai trò đang tắt) → Chuyển thẳng yêu cầu' });
+      }
+
+      // ---- CUSTOM PRE-PLAN SPECIALISTS ----
+      for (const cr of activeCustomRoles.filter((r) => r.phase === 'pre_plan')) {
+        if (typeof agents.runCustomSpecialist !== 'function') break;
+        emit({ type: 'log', stage: 'PLAN', role: cr.label, message: `Chuyên gia [${cr.label}] đang phân tích trước khi lập Plan` });
+        const adv = await agents.runCustomSpecialist({
+          customRole: cr,
+          spec,
+          fileTree,
+          stackInfo,
+          workspaceMemoryText,
+          workspaceDir: workspaceFs.root,
+          signal,
+          onEvent: agentListener('PLAN', cr.label),
+        });
+        track(cr.label, adv.usage, adv.provider);
+        if (adv.notes?.trim()) {
+          workspaceMemoryText = [workspaceMemoryText, `## Guidance from ${cr.label}\n${adv.notes.trim()}`]
+            .filter(Boolean)
+            .join('\n\n');
+          emit({ type: 'log', stage: 'PLAN', role: cr.label, message: adv.notes.trim().slice(0, 300) });
+        }
+      }
+      saveCheckpoint({ v: 1, stage: 'PLAN', spec, workspaceMemoryText });
     }
 
     // ---- PLAN ----
-    enterStage('PLAN', 'Planner đang thiết kế kế hoạch thực thi');
-    let plan;
-    if (roleEnabled('planner')) {
-      const planned = await agents.plan({
-        spec,
-        fileTree,
-        stackInfo,
-        workspaceMemoryText,
-        workspaceDir: workspaceFs.root,
-        signal,
-        onEvent: agentListener('PLAN', 'planner'),
-      });
-      track('planner', planned.usage, planned.provider);
-      plan = planned.data;
-    } else {
-      plan = {
-        summary: spec.goal,
-        steps: [{ id: '1', description: task.trim(), files: [] }],
-        verifyCommands: [...stackInfo.autoAllowedCommands],
-        acceptanceCriteria: spec.acceptanceCriteria,
-        risks: [],
-      };
-      emit({ type: 'log', stage: 'PLAN', message: 'Bỏ qua Planner (vai trò đang tắt) → Dùng danh sách kiểm thử tự động của Stack' });
+    if (!plan) {
+      enterStage('PLAN', 'Planner đang thiết kế kế hoạch thực thi');
+      if (roleEnabled('planner')) {
+        const planned = await agents.plan({
+          spec,
+          fileTree,
+          stackInfo,
+          workspaceMemoryText,
+          workspaceDir: workspaceFs.root,
+          signal,
+          onEvent: agentListener('PLAN', 'planner'),
+        });
+        track('planner', planned.usage, planned.provider);
+        plan = planned.data;
+      } else {
+        plan = {
+          summary: spec.goal,
+          steps: [{ id: '1', description: task.trim(), files: [] }],
+          verifyCommands: [...stackInfo.autoAllowedCommands],
+          acceptanceCriteria: spec.acceptanceCriteria,
+          risks: [],
+        };
+        emit({ type: 'log', stage: 'PLAN', message: 'Bỏ qua Planner (vai trò đang tắt) → Dùng danh sách kiểm thử tự động của Stack' });
+      }
+      saveCheckpoint({ v: 1, stage: 'CODE', spec, plan: structuredClone(plan), workspaceMemoryText });
     }
 
     const verifyCommands = [];

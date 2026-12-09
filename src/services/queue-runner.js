@@ -410,6 +410,9 @@ export function createQueueRunner({
     });
     bus.emit('run_started', run);
 
+    // Reset-time hints parsed from provider quota errors during this execution (ISO strings).
+    const resetHints = [];
+
     try {
       const workspaceDir = await resolveWorkspaceDir({
         workspaceRoot: config.server.workspaceRoot,
@@ -443,12 +446,15 @@ export function createQueueRunner({
           worktreesRoot,
           workspaceName: run.workspace,
           store,
+          resume: store.loadRunCheckpoint(run.id),
+          onCheckpoint: (cp) => store.saveRunCheckpoint(run.id, cp),
         },
         signal: controller.signal,
         emit: (e) => {
           if (e.data?.branchName) {
             store.updateRun(run.id, { branchName: e.data.branchName });
           }
+          if (typeof e.data?.resetAt === 'string') resetHints.push(e.data.resetAt);
           pushRunEvent(run.id, e);
         },
       });
@@ -464,6 +470,7 @@ export function createQueueRunner({
       delete result.patchDiff;
       const redactedResult = JSON.parse(redact(JSON.stringify(result)));
 
+      store.clearRunCheckpoint(run.id);
       const updated = store.updateRun(run.id, {
         status: 'done',
         stage: 'DONE',
@@ -493,8 +500,11 @@ export function createQueueRunner({
       // Quota Sleep & Auto-Resume when all available providers hit rate/quota limits
       const tokenCapHit = !cancelled && err?.code === 'TOKEN_CAP_EXCEEDED';
       if (!cancelled && !tokenCapHit && isQuotaOrRateLimitError(err)) {
+        const hints = [...resetHints, err?.resetAt, ...(Array.isArray(err?.resetHints) ? err.resetHints : [])].filter(
+          (h) => typeof h === 'string',
+        );
         const wakeAt =
-          quotaMonitor?.getNextResetTime?.() ?? new Date(Date.now() + 30 * 60 * 1000).toISOString();
+          quotaMonitor?.getNextResetTime?.({ hints }) ?? new Date(Date.now() + 30 * 60 * 1000).toISOString();
         const sleepMsg = `Hết hạn mức Quota AI — Tạm ngủ tự động tới ${wakeAt}`;
         const sleeping = store.updateRun(run.id, {
           status: 'sleeping_quota',
@@ -509,6 +519,7 @@ export function createQueueRunner({
         return;
       }
 
+      store.clearRunCheckpoint(run.id);
       const errMsg = redact(cancelled ? 'Run cancelled' : err.message);
       const updated = store.updateRun(run.id, {
         status: cancelled ? 'cancelled' : 'failed',
